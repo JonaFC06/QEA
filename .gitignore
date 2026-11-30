@@ -218,3 +218,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# Salidas de los experimentos (benchmark y multiobjetivo)
+/resultados/
+/resultados_*/
+/results/
+runs_*.pkl
+.numba_cache/

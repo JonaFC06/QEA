@@ -17,6 +17,12 @@ Ambos algoritmos comparten **exactamente la misma función de aptitud** — `Chr
 | `src/qea/qea_rover_integrado_mejorado.py` | QEA, GA, análisis estadístico y visualización. |
 | `src/qea/config.py` | Configuración y validación. |
 | `config.toml` | Ejemplo completo de configuración de la CLI. |
+| `src/qea/bench/` | Banco de pruebas: evaluador con variantes U/C, cGA, (1+1)-EA, búsqueda aleatoria, MILP, evaluador rápido (ver [Banco de pruebas](#banco-de-pruebas-y-extensión-multiobjetivo-qeabench)). |
+| `src/qea/bench/mo/` | Extensión multiobjetivo: costo, λ₂ y confiabilidad; cota SDP; NSGA-II, MOEA/D, MO-QEA; hipervolumen e IGD+. |
+| `experiments/` | Scripts de experimentos: `benchmark.py`, `multiobjetivo.py`, `ejemplo_mo.py`. |
+| `tests/` | Pruebas (`uv run pytest tests`). |
+| `slurm/multiobjetivo.slurm` | Campaña multiobjetivo completa en un nodo (sin probar en Kabré). |
+| `docs/` | Resultados de ejemplo de la comparación multiobjetivo y sus figuras. |
 
 ---
 
@@ -27,6 +33,8 @@ Ambos algoritmos comparten **exactamente la misma función de aptitud** — `Chr
 ```bash
 uv sync --locked
 ```
+
+`uv sync --locked` instala también el grupo `dev` (`pytest`, `pymoo`, `ruff`, `ty`). El banco de pruebas usa además `numba` (conectividad por escenarios), `cvxpy` (cota SDP) y `pandas` (análisis de los experimentos); `pymoo` solo sirve para que las pruebas comparen el hipervolumen contra una implementación independiente.
 
 `qiskit` y `qiskit-aer` solo son necesarios si se usa el modo de observación cuántica real. El script también ofrece un modo clásico (muestreo pseudoaleatorio) que reproduce el colapso del Q-bit sin simulador.
 
@@ -162,6 +170,108 @@ El ángulo decae exponencialmente (GDAA): `θ(g) = max(θ₀·e^(−λg), θ_min
 ### Entrelazamiento entre genes de equipo
 
 Con `use_qiskit = true` y `enable_entanglement = true`, el circuito de observación aplica, después de las rotaciones RY y antes de medir, compuertas `RXX` y/o `RZZ` de ángulo `entanglement_strength` entre el enlace líder-primer miembro de cada equipo de `constraints` y los enlaces líder-miembro restantes. Se prefieren a CX porque son simétricas y paramétricas: el líder influye sin determinar. El GA no cambia. En modo clásico, incluidas las réplicas estadísticas, no hay efecto.
+
+---
+
+## Banco de pruebas y extensión multiobjetivo (`qea.bench`)
+
+Además del QEA vs GA de la CLI, el repositorio incluye un banco de pruebas que sigue el protocolo del artículo (presupuesto medido en llamadas al evaluador, variantes **U** = costo lineal y **C** = costo con cotas de grado, 30 instancias pareadas con semillas `2026 + 137r`) y una extensión a **tres objetivos**. Usa `src/qea/chromosome.py` como oráculo de costo y restricciones; no lo modifica.
+
+### Módulos
+
+| Módulo | Contenido |
+|---|---|
+| `qea.bench.evaluator` | `ChromosomeEvaluator` con variantes U/C (penalización ρ·V), `make_cost_matrix`, `make_teams`, MILP exacto (HiGHS). |
+| `qea.bench.fast_evaluator` | `FastEvaluator`: mismo resultado que `Chromosome`, vectorizado (se verifica en `tests/test_fast_evaluator.py`). |
+| `qea.bench.algorithms` | QEA (esquemas I/II/III), GA, cGA, (1+1)-EA y búsqueda aleatoria, con `Config` y `Result`. |
+| `qea.bench.mo.evaluators` | `MOEvaluator`: objetivos **costo**, **−λ₂** (conectividad algebraica) y **1 − confiabilidad** (fallas independientes de enlaces, escenarios fijos), con la violación de grados como restricción aparte. |
+| `qea.bench.mo.sdp_bound` | Cota superior certificada de λ₂ bajo un presupuesto de costo (relajación SDP) y enumeración exacta para n = 8. |
+| `qea.bench.mo.algorithms` | NSGA-II, MOEA/D, MO-QEA y búsqueda aleatoria con archivo, bajo el mismo protocolo de presupuesto. |
+| `qea.bench.mo.indicators` | Hipervolumen exacto (2D/3D), IGD+, frente no dominado, normalización común. |
+| `qea.bench.mo.exact_front` | Frente de Pareto exacto por enumeración (n = 8) para validar a los algoritmos. |
+
+### Cómo correrlo
+
+```bash
+uv sync --locked
+uv run pytest tests -q                                   # 24 pruebas, ~25 s
+
+uv run python experiments/ejemplo_mo.py                  # ejemplo corto: objetivos y cota SDP
+uv run python experiments/benchmark.py --quick           # QEA/GA/cGA/(1+1)-EA/RS vs MILP, ~30 s
+uv run python experiments/multiobjetivo.py --quick       # multiobjetivo, ~10 s
+uv run python experiments/multiobjetivo.py --tune --workers 4
+uv run python experiments/multiobjetivo.py --inst 30 --workers 4     # campaña completa
+```
+
+`multiobjetivo.py` es **reanudable**: cada corrida terminada se guarda en `resultados_mo/runs_*.pkl` y, si el proceso muere, basta repetir el mismo comando. Las salidas (`summary_mo.csv`, `statistics_mo.csv`, `raw_mo.csv`, `anytime_mo.png`, `frentes_mo.png`) quedan en `resultados_mo/`. En el clúster: `sbatch slurm/multiobjetivo.slurm` desde la raíz del repositorio (no probado en Kabré; revise partición y tiempo).
+
+### Uso programático
+
+```python
+from qea.bench.evaluator import make_cost_matrix, make_teams
+from qea.bench.mo.algorithms import run_moead, run_moqea, run_nsga2
+from qea.bench.mo.evaluators import MOEvaluator
+from qea.bench.mo.indicators import normalized_hv, pooled_reference
+
+n = 10
+ev = MOEvaluator(n, make_cost_matrix(n, 2026), make_teams(n), variant="C",
+                 p_fail=0.2, n_scenarios=2000, scenario_seed=1)
+algos = {"NSGA-II": run_nsga2, "MOEA/D": run_moead, "MO-QEA": run_moqea}
+res = {name: fn(ev, budget=10_000, seed=2026) for name, fn in algos.items()}
+
+# Hipervolumen normalizado con ideal/nadir comunes (frente unión de los tres)
+ideal, nadir, _ = pooled_reference([r.F for r in res.values()])
+for name, r in res.items():
+    print(name, len(r.F), normalized_hv(r.F, ideal, nadir))
+```
+
+Cada `run_*` devuelve un `MOResult` con el archivo final de soluciones factibles no dominadas (`X`, `F`), "fotos" del archivo a distintos puntos del presupuesto (`snapshots`) y las llamadas hasta la primera solución factible.
+
+### Protocolo de la comparación multiobjetivo
+
+- **Objetivos (a minimizar):** costo lineal, −λ₂ y 1 − confiabilidad; la violación de las cotas de grado se trata como restricción (dominancia con restricciones de Deb, 2002), no como penalización.
+- **Presupuesto:** 10⁴ llamadas al evaluador por corrida; ningún algoritmo conoce el presupuesto, así que las "fotos" del archivo a 1 %, 2 %, 5 %, 10 %, 20 %, 50 % y 100 % equivalen a corridas con ese presupuesto.
+- **Salida de cada algoritmo:** archivo externo no acotado de soluciones factibles no dominadas, igual para los cuatro.
+- **Indicador principal:** hipervolumen normalizado. Por instancia se une el frente de todos los algoritmos; su ideal y nadir normalizan los objetivos; punto de referencia 1.1·(1, 1, 1). Secundarios: IGD+, tamaño del archivo y llamadas hasta la primera solución factible.
+- **Confiabilidad:** escenarios de falla fijos por instancia (números aleatorios comunes). El archivo final se vuelve a evaluar con escenarios nuevos (`hv_val`).
+- **Estadística:** Wilcoxon pareado con corrección de Holm, Â₁₂ y Friedman, cada algoritmo contra MO-QEA.
+- **Tuning:** n = 20, 6 instancias distintas de las de evaluación, 8 configuraciones por algoritmo (`docs/resultados_mo/tuning_mo.json`).
+- **Parámetros del MO-QEA en la comparación:** H = 8 (45 cromosomas), θ₀ = 0.05π, λ = 0 (sin decaimiento), θ_min = 0.001π, esquema I, migración local cada 10 generaciones. Fiel al artículo: sin piso de probabilidad.
+
+### Resultados (10 instancias por n, 10⁴ llamadas, variante C, p_fail = 0.2, 2000 escenarios)
+
+Hipervolumen normalizado, media ± desviación entre instancias (`docs/resultados_mo/`):
+
+| n | NSGA-II | MOEA/D | MO-QEA | Búsqueda aleatoria |
+|---|---|---|---|---|
+| 10 | 0.831 ± 0.096 | 0.832 ± 0.106 | 0.626 ± 0.146 | 0.057 ± 0.107 |
+| 20 | 0.796 ± 0.106 | 0.859 ± 0.115 | 0.472 ± 0.162 | 0.000 |
+| 30 | 0.732 ± 0.114 | 0.752 ± 0.127 | 0.294 ± 0.104 | 0.000 |
+
+NSGA-II y MOEA/D superan al MO-QEA en los tres tamaños (Wilcoxon pareado con Holm, p = 0.0059, el mínimo alcanzable con 10 instancias; Â₁₂ entre 0.82 y 1.00). Mediana de llamadas hasta la primera solución factible: MO-QEA 679 / 4154 / 8178 (n = 10 / 20 / 30); MOEA/D 156 / 727 / 1862; NSGA-II 270 / 996 / 2202.
+
+![Calidad anytime del archivo](docs/img/mo_anytime.png)
+![Frentes finales de la instancia 0](docs/img/mo_frentes.png)
+
+### Validación
+
+- Hipervolumen e IGD+ coinciden con `pymoo`, con Monte Carlo y con fórmulas cerradas.
+- La dominancia con restricciones y el ordenamiento no dominado coinciden con una implementación de fuerza bruta.
+- La rotación vectorizada del MO-QEA es idéntica a `QuantumChromosome.rotate` (esquemas I, II y III).
+- El presupuesto se cumple exactamente, y el archivo de cada algoritmo es el frente factible no dominado de todo lo que evaluó.
+- n = 8, variante U: el frente de Pareto exacto (55 puntos, por enumeración de las 2¹⁶ topologías) no es dominado por ningún archivo, y NSGA-II, MOEA/D y MO-QEA alcanzan 0.92–0.95 de su hipervolumen con 1000–5000 llamadas.
+- La cota SDP de λ₂ nunca queda por debajo del óptimo entero exacto (n = 8, variantes U y C).
+
+### Límites de estos resultados
+
+- Son 10 instancias por n, no 30.
+- El hipervolumen es **relativo**: se normaliza con el frente unión de los cuatro algoritmos de cada instancia. Solo en n = 8 (variante U) existe el frente verdadero.
+- Con `p_fail = 0.1` el tercer objetivo es casi degenerado (con grado mínimo 3 la desconexión es ≤ 0.01); por eso el valor por defecto de la comparación es 0.2.
+- La confiabilidad usa escenarios fijos (SAA). `hv_val` repite el cálculo con escenarios nuevos y coincide con `hv` dentro de la dispersión.
+- El tuning se hizo solo en n = 20.
+- Los objetivos se redondean a 10⁻⁹: sin eso, el ruido numérico (~10⁻¹⁵) hacía que topologías con λ₂ idéntico se "dominaran" entre sí.
+- Que el MO-QEA tarde en llegar a la factibilidad es un hecho medido; la explicación (el muestreo independiente por gen rara vez cae en la región factible) es una hipótesis que aún no se ha probado.
+- En la variante C con n = 8 y dos coordinadores solo 9 de las 2¹⁶ topologías son factibles, por eso el frente exacto se valida con la variante U.
 
 ---
 
